@@ -1,21 +1,12 @@
-# -*- coding: utf-8 -*-
-"""Замер кандидатов
-
-    python -m desk.bench --n 5     # пробный запуск
-    python -m desk.bench --n 30    # сдаточный замер
-    python -m desk.bench --n 30 --only "короткая постановка"
-
-Кандидат это постановка задачи и добавка к запросу. Все кандидаты
-проходят одни и те же обращения. Таблица печатается и сохраняется
-в runs/s1_bench.md
-"""
 from __future__ import annotations
 
 import argparse
 import asyncio
 import datetime
+import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from math import ceil
 from typing import Any, Dict, List, Optional
 
 from .config import RUNS
@@ -39,10 +30,20 @@ DETAILED = (
 - другое: всё остальное; при сомнении выбирай «другое»."""
 )
 
-# Рассуждение. max_tokens кандидата должен быть больше budget_tokens
-THINKING = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+EXAMPLES = """
 
-# Обращений в день для прогноза на месяц
+Примеры разбора
+1. «Хотел перевести деньги тренеру, но выбрал его тёзку. Как вернуть перевод?»
+Клиент ошибся с получателем перевода. Покупки у продавца не было.
+Ответ: платежи
+
+2. «Мастерская отменила заказ и вчера отправила деньги обратно. Когда увижу их на карте?»
+Продавец уже оформил возврат за заказ. Клиент уточняет срок зачисления.
+Ответ: возвраты
+
+На новое обращение ответь только названием категории."""
+
+THINKING = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
 FLOW_PER_DAY = 50_000
 
 
@@ -50,7 +51,7 @@ FLOW_PER_DAY = 50_000
 class Candidate:
     name: str
     system: str
-    body: Dict[str, Any] = field(default_factory=dict)  # добавка к запросу
+    body: Dict[str, Any] = field(default_factory=dict)
     max_tokens: int = 16
 
 
@@ -58,24 +59,23 @@ CANDIDATES = [
     Candidate("короткая постановка", SHORT),
     Candidate("постановка с правилами", DETAILED),
     Candidate("правила + рассуждение", DETAILED, body=THINKING, max_tokens=2048),
+    Candidate("правила + примеры", DETAILED + EXAMPLES),
 ]
 
 
 @dataclass
 class Row:
-    """Итог одного обращения"""
-
     id: str
-    ok: bool  # категория совпала с эталоном
-    failed: bool = False  # вызов не удался
-    truncated: bool = False  # ответ оборван
+    ok: bool
+    failed: bool = False
+    truncated: bool = False
     latency_s: float = 0.0
     ttft_s: Optional[float] = None
     usage: Usage = field(default_factory=Usage)
+    prediction: Optional[str] = None
 
 
 def prompt(cand: Candidate, row: Dict[str, Any]) -> List[Dict[str, str]]:
-    """Постановка кандидата и текст обращения"""
     return [
         {"role": "system", "content": cand.system},
         {"role": "user", "content": row["text"]},
@@ -83,29 +83,22 @@ def prompt(cand: Candidate, row: Dict[str, Any]) -> List[Dict[str, str]]:
 
 
 def parse_category(text: str) -> Optional[str]:
-    """Первая категория, которая встретилась в ответе"""
     low = text.lower()
     found = [(low.find(c), c) for c in CATEGORIES if c in low]
     return min(found)[1] if found else None
 
 
 def percentile(values: List[float], q: float) -> float:
-    """Процентиль q списка значений"""
     if not values:
         return 0.0
     ordered = sorted(values)
-    idx = max(0, min(len(ordered) - 1, int(-(-q * len(ordered) // 1)) - 1))
-    return ordered[idx]
+    rank = ceil(q * len(ordered))
+    return ordered[max(1, min(rank, len(ordered))) - 1]
 
 
 async def run_candidate(
     llm: Any, cand: Candidate, rows: List[Dict[str, Any]], concurrency: int = 4
 ) -> List[Row]:
-    """Прогоняет обращения через кандидата, не больше concurrency сразу
-
-    Если вызов не удался, обращение засчитывается как ошибка,
-    и замер идёт дальше
-    """
     client = llm.variant(extra_body={**llm.cfg.extra_body, **cand.body})
     gate = asyncio.Semaphore(concurrency)
 
@@ -117,13 +110,15 @@ async def run_candidate(
                 )
             except LLMError:
                 return Row(row["id"], ok=False, failed=True)
+        category = parse_category(res.text)
         return Row(
             row["id"],
-            parse_category(res.text) == row["gold"]["category"],
+            ok=category == row["gold"]["category"],
             truncated=res.truncated,
             latency_s=res.total_s,
             ttft_s=res.ttft_s,
             usage=res.usage,
+            prediction=category,
         )
 
     return list(await asyncio.gather(*(one(r) for r in rows)))
@@ -132,15 +127,14 @@ async def run_candidate(
 def summarize(
     name: str, rows: List[Row], flow_per_day: int = FLOW_PER_DAY
 ) -> Dict[str, Any]:
-    """Строка таблицы для кандидата
-
-    Сбой считается ошибкой. Задержки и расход считаются по удачным вызовам
-    """
     done = [r for r in rows if not r.failed]
     total = Usage()
     for r in done:
         total = total + r.usage
-    per = lambda value: value / max(1, len(done))
+
+    def per(value):
+        return value / max(1, len(done))
+
     latencies = [r.latency_s for r in done]
     ttfts = [r.ttft_s for r in done if r.ttft_s is not None]
     return {
@@ -149,39 +143,62 @@ def summarize(
         "p50, с": percentile(latencies, 0.5),
         "p95, с": percentile(latencies, 0.95),
         "первый токен p50, с": percentile(ttfts, 0.5),
+        "входных на обращение": per(
+            total.input_tokens + total.cache_read_tokens + total.cache_write_tokens
+        ),
+        "входных без кэша": per(total.input_tokens),
         "токенов на обращение": per(total.total_tokens),
         "взвешенных на обращение": per(total.weighted),
         "цена за 1000, у.е.": 1000 * per(total.cost),
         "взвешенных в месяц, млн": per(total.weighted) * flow_per_day * 30 / 1e6,
         "цена в месяц, у.е.": per(total.cost) * flow_per_day * 30,
+        "с исправлениями, у.е.": monthly_cost(rows, flow_per_day),
         "обрезано": sum(r.truncated for r in done),
         "сбоев": len(rows) - len(done),
     }
 
 
+def monthly_cost(rows: List[Row], flow_per_day: int = FLOW_PER_DAY) -> float:
+    if not rows:
+        raise ValueError("Для прогноза нужен хотя бы один результат")
+    costs = [r.usage.cost for r in rows if not r.failed]
+    model = sum(costs) / max(1, len(costs))
+    corrections = 2 * 10 * sum(not r.ok for r in rows) / len(rows)
+    return (model + corrections) * flow_per_day * 30
+
+
 def table(rows: List[Dict[str, Any]]) -> str:
-    """Таблица в формате Markdown"""
     heads = list(rows[0])
-    fmt = lambda v: ("%.3f" % v if isinstance(v, float) else str(v))
+
+    def fmt(value):
+        return f"{value:.3f}" if isinstance(value, float) else str(value)
+
     lines = ["| " + " | ".join(heads) + " |", "|" + "---|" * len(heads)]
     lines += ["| " + " | ".join(fmt(r[h]) for h in heads) + " |" for r in rows]
     return "\n".join(lines)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
+    ap = argparse.ArgumentParser(description="Сравнение постановок на обращениях из dev")
     ap.add_argument("--n", type=int, default=30, help="сколько обращений из dev взять")
-    ap.add_argument("--only", default=None, help="имя одного кандидата")
+    selection = ap.add_mutually_exclusive_group()
+    selection.add_argument("--only", default=None, help="имя одного кандидата")
+    selection.add_argument("--base", action="store_true", help="три исходных кандидата")
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument(
         "--flow", type=int, default=FLOW_PER_DAY, help="обращений в день для прогноза"
     )
     args = ap.parse_args()
+    if min(args.n, args.concurrency, args.flow) < 1:
+        ap.error("--n, --concurrency и --flow должны быть положительными")
     rows = tickets("dev", args.n)
-    llm = LLM(cache=False)  # задержку мерим без кэша
-    chosen = [c for c in CANDIDATES if args.only in (None, c.name)]
+    pool = CANDIDATES[:3] if args.base else CANDIDATES
+    chosen = [c for c in pool if args.only in (None, c.name)]
+    if not chosen:
+        ap.error("неизвестный кандидат: " + args.only)
+    llm = LLM(cache=False)
+    if not llm.cfg.api_key:
+        ap.error("задайте LLM_API_KEY в .env")
     started = time.time()
 
     async def run_all() -> List[List[Row]]:
@@ -190,7 +207,9 @@ def main() -> None:
         ]
 
     results, spent = [], 0.0
+    details = {}
     for cand, done in zip(chosen, asyncio.run(run_all())):
+        details[cand.name] = [asdict(r) for r in done]
         spent += sum(r.usage.weighted for r in done)
         results.append(summarize(cand.name, done, args.flow))
     report = table(results)
@@ -202,6 +221,9 @@ def main() -> None:
     )
     print(footer)
     RUNS.mkdir(parents=True, exist_ok=True)
+    (RUNS / "s1_bench.json").write_text(
+        json.dumps(details, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     (RUNS / "s1_bench.md").write_text(
         "# Замер кандидатов, %s\n\n%s\n%s\n" % (stamp, report, footer), encoding="utf-8"
